@@ -3,7 +3,6 @@
 	import { open_save_location } from '../../logic/file';
 	import LoadingIndicator from '../../svelte-ui/elements/loading-indicator.svelte';
 	import IoMdSettings from 'svelte-icons/io/IoMdSettings.svelte';
-	import { find_all_indicies } from '../../svelte-ui/util';
 	import Button from '../../svelte-ui/elements/button.svelte';
 	import Checkbox from '../../svelte-ui/elements/checkbox.svelte';
 	import ConfigModal from './config.modal.svelte';
@@ -14,7 +13,6 @@
 		get_date,
 		get_formatted_date,
 		get_config,
-		hexToString,
 		calculate_kd,
 		PERSONAL_FAMILY_NAME_KEY
 	} from '../../components/create-config/config';
@@ -25,10 +23,12 @@
 	import Select from './select.svelte';
 	import { dev } from '$app/environment';
 	import GuildInfos from './guild-infos.svelte';
+	import { candidate_is_kill, candidate_name_at_index } from '../../logic/logger-event';
 
 	export let logs: LogType[];
 	export let height = 155;
 	export let loading = false;
+	export let status_message = 'Waiting for logs...';
 
 	let possible_name_offsets: { offset: number; count: number }[][] = [];
 	let name_indicies: number[] = [0, 0, 0, 0, 0];
@@ -76,7 +76,6 @@
 		auto_scroll && setTimeout(scroll);
 
 		if (logs.length < 50 || logs.length % 100 === 0) {
-			possible_kill_offsets = find_kill_offset(logs).map((offset) => offset);
 			calculate_config();
 		} else {
 			write_live_output();
@@ -127,67 +126,46 @@
 	}
 
 	async function update_config_wrapper(identifier?: string) {
+		const player_one_offset =
+			possible_name_offsets[player_one_index]?.[name_indicies[player_one_index] ?? 0]?.offset;
+		const player_two_offset =
+			possible_name_offsets[player_two_index]?.[name_indicies[player_two_index] ?? 0]?.offset;
+		const guild_offset =
+			possible_name_offsets[guild_index]?.[name_indicies[guild_index] ?? 0]?.offset;
+		const kill_offset = possible_kill_offsets[kill_index] ?? config?.kill ?? 0;
+
+		if (
+			player_one_offset === undefined ||
+			player_two_offset === undefined ||
+			guild_offset === undefined
+		) {
+			return;
+		}
+
 		config = {
 			...config,
 			patch: get_date(),
 			identifier: identifier || config.identifier,
-			player_one: possible_name_offsets[player_one_index][name_indicies[player_one_index]].offset,
-			player_two: possible_name_offsets[player_two_index][name_indicies[player_two_index]].offset,
-			guild: possible_name_offsets[guild_index][name_indicies[guild_index]].offset,
-			kill: possible_kill_offsets[kill_index]
+			player_one: player_one_offset,
+			player_two: player_two_offset,
+			guild: guild_offset,
+			kill: kill_offset
 		};
 		await update_config(config);
 		await write_live_output();
 	}
 
-	$: get_name_options = (i: number, log: LogType) => {
-		const names = possible_name_offsets
-			/* .filter((_, index) => index !== i) */
-			.map((list, index) => {
-				const selected = name_indicies[index];
-				return hexToString(log.hex.slice(list[selected].offset, list[selected].offset + 64))
-					.replaceAll('\0', '')
-					.replaceAll(' ', '');
-			});
-		return names;
+	$: get_name_options = (_i: number, log: LogType) => {
+		return log.names.map((_, index) => candidate_name_at_index(log, index));
 	};
 
 	$: get_name = (i: number, log: LogType) => {
-		const list = possible_name_offsets[i];
-		const selected = name_indicies[i];
-		return hexToString(log.hex.slice(list[selected].offset, list[selected].offset + 64))
-			.replaceAll('\0', '')
-			.replaceAll(' ', '');
+		return candidate_name_at_index(log, i);
 	};
 
-	function find_kill_offset(logs: LogType[]) {
-		const all_indicies: number[] = [];
-		for (const log of logs) {
-			let indicies = find_all_indicies(log.hex, '01');
-			indicies = indicies.filter((index) =>
-				log.names.every((n) => index > n.offset + 64 || index < n.offset)
-			);
-			all_indicies.push(...indicies);
-		}
-		const possible_kill_offsets = new Map<number, number>();
-		for (const log of logs) {
-			for (const index of all_indicies) {
-				if (log.hex.slice(index, index + 2) === '00') {
-					if (possible_kill_offsets.has(index)) {
-						possible_kill_offsets.set(index, possible_kill_offsets.get(index)! + 1);
-					} else {
-						possible_kill_offsets.set(index, 1);
-					}
-				}
-			}
-		}
-		// creates array sorted by value
-		const sorted = Array.from(possible_kill_offsets.entries())
-			.sort((a, b) => b[1] - a[1])
-			.map((a) => a[0] + 1);
-
-		return sorted;
-	}
+	$: is_kill = (log: LogType) => {
+		return candidate_is_kill(log);
+	};
 
 	function update_names(target: 'player_one' | 'player_two' | 'guild', e: Event) {
 		if (target === 'player_one') {
@@ -237,14 +215,14 @@
 			const player_two_name = get_name(player_two_index, log);
 			const guild_name = get_name(guild_index, log);
 			if (config.include_characters) {
-				const remaining_indicies = [0, 1, 2, 3, 4].filter(
-					(i) => i !== player_one_index && i !== player_two_index && i !== guild_index
-				);
+				const remaining_indicies = log.names
+					.map((_, index) => index)
+					.filter((i) => i !== player_one_index && i !== player_two_index && i !== guild_index);
 				const remaining_names = remaining_indicies.map((i) => get_name(i, log));
 				characters = ` (${remaining_names.join(',')})`;
 			}
 
-			if (log.hex[possible_kill_offsets[kill_index]] === '1')
+			if (is_kill(log))
 				output += `[${log.time}] ${player_one_name} has killed ${player_two_name} from ${guild_name}${characters}\n`;
 			else
 				output += `[${log.time}] ${player_one_name} died to ${player_two_name} from ${guild_name}${characters}\n`;
@@ -284,7 +262,7 @@
 	$: disabled = logs.length === 0 || loading;
 
 	$: own_guild_member_count = logs.reduce((players, log) => {
-		const name = log.names[player_one_index].name;
+		const name = get_name(player_one_index, log);
 		if (!players.includes(name)) {
 			players.push(name);
 		}
@@ -292,7 +270,7 @@
 	}, [] as string[]).length;
 
 	$: enemy_count = logs.reduce((players, log) => {
-		const name = log.names[player_two_index].name;
+		const name = get_name(player_two_index, log);
 		if (!players.includes(name)) {
 			players.push(name);
 		}
@@ -301,8 +279,8 @@
 
 	$: alliance_overview = logs.reduce(
 		(acc, log) => {
-			const is_kill = log.hex[possible_kill_offsets[kill_index]] === '1';
-			if (is_kill) {
+			const log_is_kill = is_kill(log);
+			if (log_is_kill) {
 				acc.own.kills += 1;
 				acc.enemy.deaths += 1;
 			} else {
@@ -326,9 +304,9 @@
 		) {
 			return { killer: '', victim: '' };
 		}
-		const is_kill = log.hex[possible_kill_offsets[kill_index]] === '1';
-		const killer = is_kill ? get_name(player_one_index, log) : get_name(player_two_index, log);
-		const victim = is_kill ? get_name(player_two_index, log) : get_name(player_one_index, log);
+		const log_is_kill = is_kill(log);
+		const killer = log_is_kill ? get_name(player_one_index, log) : get_name(player_two_index, log);
+		const victim = log_is_kill ? get_name(player_two_index, log) : get_name(player_one_index, log);
 		return { killer, victim };
 	}
 
@@ -409,52 +387,57 @@
 		</button>
 	</div>
 	<div class="w-full flex gap-2 pb-14" style="height: {height}px;">
-		<div class="w-[550px] flex-shrink-0 rounded-lg border border-gray-700 overflow-hidden p-2 relative h-full">
-		{#if loading && logs.length === 0}
-			<div class="absolute inset-0 flex justify-center items-center mb-14">
-				<LoadingIndicator />
-			</div>
-		{:else if logs.length === 0 && !loading}
-			<div class="absolute inset-0 flex items-center justify-center">
-				<p class="text-gray-400">Waiting for logs...</p>
-			</div>
-		{/if}
-		{#key logs.length === 0}
-			<VirtualList items={logs} let:item={log}>
-				<div class="flex gap-2 group py-1 items-center px-1">
-					<p class="text-sm text-gray-400">{log.time}</p>
-					<!-- <p>{log.names[player_one_index].name}</p> -->
-					<Select
-						options={get_name_options(player_one_index, log)}
-						selected_value={player_one_index}
-						on_change={(e) => update_names('player_one', e)}
-					/>
-					<div class="flex justify-center items-center w-16">
-						{#if log.hex[possible_kill_offsets[kill_index]] === '1'}
-							<p class="self-center text-submarine-500">killed</p>
-						{:else}
-							<p class="self-center text-red-500">died to</p>
-						{/if}
-					</div>
-					<Select
-						options={get_name_options(player_two_index, log)}
-						selected_value={player_two_index}
-						on_change={(e) => update_names('player_two', e)}
-					/>
-					<p class="text-sm text-gray-400">from</p>
-					<Select
-						options={get_name_options(guild_index, log)}
-						selected_value={guild_index}
-						on_change={(e) => update_names('guild', e)}
-					/>
-					<!-- <div class="ml-auto hidden group-hover:flex items-center">
+		<div
+			class="w-[550px] flex-shrink-0 rounded-lg border border-gray-700 overflow-hidden p-2 relative h-full"
+		>
+			{#if loading && logs.length === 0}
+				<div class="absolute inset-0 flex justify-center items-center mb-14">
+					<LoadingIndicator />
+				</div>
+			{:else if logs.length === 0 && !loading}
+				<div
+					class="absolute inset-0 flex flex-col gap-1 items-center justify-center px-6 text-center"
+				>
+					<p class="text-gray-400">Waiting for logs...</p>
+					<p class="text-xs text-gray-500 line-clamp-2" title={status_message}>{status_message}</p>
+				</div>
+			{/if}
+			{#key logs.length === 0}
+				<VirtualList items={logs} let:item={log}>
+					<div class="flex gap-2 group py-1 items-center px-1">
+						<p class="text-sm text-gray-400">{log.time}</p>
+						<!-- <p>{log.names[player_one_index].name}</p> -->
+						<Select
+							options={get_name_options(player_one_index, log)}
+							selected_value={player_one_index}
+							on_change={(e) => update_names('player_one', e)}
+						/>
+						<div class="flex justify-center items-center w-16">
+							{#if is_kill(log)}
+								<p class="self-center text-submarine-500">killed</p>
+							{:else}
+								<p class="self-center text-red-500">died to</p>
+							{/if}
+						</div>
+						<Select
+							options={get_name_options(player_two_index, log)}
+							selected_value={player_two_index}
+							on_change={(e) => update_names('player_two', e)}
+						/>
+						<p class="text-sm text-gray-400">from</p>
+						<Select
+							options={get_name_options(guild_index, log)}
+							selected_value={guild_index}
+							on_change={(e) => update_names('guild', e)}
+						/>
+						<!-- <div class="ml-auto hidden group-hover:flex items-center">
 						<button on:click={() => null}>
 							<Icon icon={MdDelete} class="self-center text-red-500" />
 						</button>
 					</div> -->
-				</div>
-			</VirtualList>
-		{/key}
+					</div>
+				</VirtualList>
+			{/key}
 		</div>
 		<!-- Stats panel fills the remaining right space -->
 		<div class="flex-1 flex flex-col gap-2 text-xs h-full overflow-y-auto">
@@ -467,7 +450,7 @@
 							ModalManager.open(GuildInfos, {
 								logs: logs.map((l) => ({
 									names: l.names.map((n) => n.name),
-									kill: l.hex[possible_kill_offsets[kill_index]] === '1'
+									kill: is_kill(l)
 								})),
 								guild_index,
 								player_one_index,
@@ -485,9 +468,15 @@
 						<span class="text-gray-500 mx-1">·</span>
 						<span class="text-red-500">D {alliance_overview.own.deaths}</span>
 						<span class="text-gray-500 mx-1">·</span>
-						<span class="font-semibold">{calculate_kd(alliance_overview.own.kills, alliance_overview.own.deaths)}</span>
+						<span class="font-semibold"
+							>{calculate_kd(alliance_overview.own.kills, alliance_overview.own.deaths)}</span
+						>
 					</p>
-					<p class="text-gray-400 mt-0.5">Enemy K/D: <span class="font-semibold text-foreground-secondary">{calculate_kd(alliance_overview.enemy.kills, alliance_overview.enemy.deaths)}</span></p>
+					<p class="text-gray-400 mt-0.5">
+						Enemy K/D: <span class="font-semibold text-foreground-secondary"
+							>{calculate_kd(alliance_overview.enemy.kills, alliance_overview.enemy.deaths)}</span
+						>
+					</p>
 				{/if}
 			</div>
 			<div class="rounded-lg border border-gray-700 p-2.5">
@@ -506,7 +495,9 @@
 						<span class="text-gray-500 mx-1">·</span>
 						<span class="text-red-500">D {personal_stats.deaths}</span>
 						<span class="text-gray-500 mx-1">·</span>
-						<span class="font-semibold">{calculate_kd(personal_stats.kills, personal_stats.deaths)}</span>
+						<span class="font-semibold"
+							>{calculate_kd(personal_stats.kills, personal_stats.deaths)}</span
+						>
 					</p>
 				{/if}
 			</div>
@@ -518,10 +509,12 @@
 					<div class="mb-3">
 						<div class="flex justify-between mb-1">
 							<span class="text-gray-400">Your Alliance</span>
-							<span class="font-semibold">{calculate_kd(alliance_overview.own.kills, alliance_overview.own.deaths)}</span>
+							<span class="font-semibold"
+								>{calculate_kd(alliance_overview.own.kills, alliance_overview.own.deaths)}</span
+							>
 						</div>
 						<div class="h-1.5 rounded-full bg-gray-700 overflow-hidden">
-							<div class="h-full bg-submarine-500 transition-all" style="width: {ownKillPct}%"></div>
+							<div class="h-full bg-submarine-500 transition-all" style="width: {ownKillPct}%" />
 						</div>
 						<div class="flex justify-between mt-1">
 							<span class="text-submarine-500">K {alliance_overview.own.kills}</span>
@@ -531,10 +524,12 @@
 					<div>
 						<div class="flex justify-between mb-1">
 							<span class="text-gray-400">Enemy</span>
-							<span class="font-semibold">{calculate_kd(alliance_overview.enemy.kills, alliance_overview.enemy.deaths)}</span>
+							<span class="font-semibold"
+								>{calculate_kd(alliance_overview.enemy.kills, alliance_overview.enemy.deaths)}</span
+							>
 						</div>
 						<div class="h-1.5 rounded-full bg-gray-700 overflow-hidden">
-							<div class="h-full bg-red-500 transition-all" style="width: {enemyKillPct}%"></div>
+							<div class="h-full bg-red-500 transition-all" style="width: {enemyKillPct}%" />
 						</div>
 						<div class="flex justify-between mt-1">
 							<span class="text-submarine-500">K {alliance_overview.enemy.kills}</span>
